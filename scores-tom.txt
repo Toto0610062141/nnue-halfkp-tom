@@ -1,0 +1,7 @@
+reseau charge et verifie
+42
+-240
+204
+152
+-57
+128

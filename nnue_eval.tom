@@ -1,0 +1,320 @@
+# nnue_eval.tom — Évaluation NNUE HalfKP 256x2-32-32 en TOM 1.6.
+#
+# Charge un fichier .nnue au format de l'ère Stockfish 12 (ceux que lit la
+# bibliothèque nnue-probe de Daniel Shawul : 21 022 697 octets, HalfKP
+# 41024 -> 256x2, puis 512 -> 32 -> 32 -> 1, aucun terme PSQT séparé) et
+# évalue des positions données en FEN, en arithmétique entière exacte.
+#
+# Écrit d'après la spécification du format (en-tête, ordre des tenseurs,
+# quantifications), pas par traduction d'un code existant.
+#
+# Protocole du programme de démonstration (entrée standard, une par ligne) :
+#   - une ligne FEN            -> affiche le score (relatif au trait)
+#   - une ligne "bench N"      -> évalue N fois la position initiale et
+#                                 affiche le temps écoulé et les évals/s
+# Le chemin du fichier .nnue est la constante CHEMIN_RESEAU ci-dessous.
+
+import std.io
+import std.time
+
+# --- Constantes du format -------------------------------------------------
+
+def chemin_reseau() -> String:
+    return "nn-04cf2b4ed1da.nnue"
+
+def taille_attendue() -> Int:
+    return 21022697
+
+# Décalages (en octets) des sections dans le fichier.
+def off_biais_ft() -> Int:
+    return 193
+
+def off_poids_ft() -> Int:
+    return 705
+
+def off_biais_c1() -> Int:
+    return 21004997
+
+def off_poids_c1() -> Int:
+    return 21005125
+
+def off_biais_c2() -> Int:
+    return 21021509
+
+def off_poids_c2() -> Int:
+    return 21021637
+
+def off_biais_sortie() -> Int:
+    return 21022661
+
+def off_poids_sortie() -> Int:
+    return 21022665
+
+# --- Décodage des scalaires (little-endian, signés) ------------------------
+
+def i16a(d: Array[UInt], off: Int) -> Int:
+    let v = uint_to_int(d[off]) + 256 * uint_to_int(d[off + 1])
+    if v >= 32768:
+        return v - 65536
+    return v
+
+def i32a(d: Array[UInt], off: Int) -> Int:
+    let v = uint_to_int(d[off]) + 256 * uint_to_int(d[off + 1]) + 65536 * uint_to_int(d[off + 2]) + 16777216 * uint_to_int(d[off + 3])
+    if v >= 2147483648:
+        return v - 4294967296
+    return v
+
+def i8a(d: Array[UInt], off: Int) -> Int:
+    let v = uint_to_int(d[off])
+    if v >= 128:
+        return v - 256
+    return v
+
+def u32a(d: Array[UInt], off: Int) -> Int:
+    return uint_to_int(d[off]) + 256 * uint_to_int(d[off + 1]) + 65536 * uint_to_int(d[off + 2]) + 16777216 * uint_to_int(d[off + 3])
+
+# --- Petites utilités -------------------------------------------------------
+
+def borne(x: Int, lo: Int, hi: Int) -> Int:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+# Division tronquée vers zéro (sémantique C), construite sur des opérandes
+# positifs pour ne pas dépendre de la convention de / sur les négatifs.
+def div_tronc(a: Int, b: Int) -> Int:
+    if a >= 0:
+        return a / b
+    return -((-a) / b)
+
+# Vérification d'en-tête : taille et les quatre marqueurs du format.
+def verifier(d: Array[UInt]) -> Bool:
+    if array_len[UInt](d) != taille_attendue():
+        return false
+    if u32a(d, 0) != 2062757654:
+        return false
+    if u32a(d, 4) != 1046128366:
+        return false
+    if u32a(d, 8) != 177:
+        return false
+    if u32a(d, 189) != 1567217592:
+        return false
+    if u32a(d, 21004993) != 1664315734:
+        return false
+    return true
+
+# --- Analyse du FEN ---------------------------------------------------------
+#
+# Codes pièces (convention de la référence) : roi blanc 1, dame blanche 2,
+# tour 3, fou 4, cavalier 5, pion 6 ; roi noir 7, dame noire 8, tour 9,
+# fou 10, cavalier 11, pion noir 12. Cases : a1 = 0, ..., h8 = 63.
+# La liste rendue met le roi blanc en 0, le roi noir en 1, puis les autres
+# pièces dans l'ordre de balayage rang 8 -> rang 1, fichier a -> h.
+
+def code_piece(code: Int) -> Int:
+    if code == 75:
+        return 1
+    if code == 81:
+        return 2
+    if code == 82:
+        return 3
+    if code == 66:
+        return 4
+    if code == 78:
+        return 5
+    if code == 80:
+        return 6
+    if code == 107:
+        return 7
+    if code == 113:
+        return 8
+    if code == 114:
+        return 9
+    if code == 98:
+        return 10
+    if code == 110:
+        return 11
+    if code == 112:
+        return 12
+    return 0
+
+def decouper(s: String) -> Array[String]:
+    let mut mots = array_new[String]()
+    let mut cur = ""
+    let mut i = 0
+    while i <= byte_len(s):
+        if i == byte_len(s) or byte_at(s, i) <= 32:
+            if byte_len(cur) > 0:
+                mots = array_push[String](mots, cur)
+                cur = ""
+        else:
+            cur = concat(cur, unwrap_or_result[String, ParseError](string_from_bytes([int_to_uint(byte_at(s, i))]), ""))
+        i = i + 1
+    return mots
+
+def orient(c: Int, s: Int) -> Int:
+    if c == 0:
+        return s
+    return 63 - s
+
+# PieceToIndex[perspective][code pièce], PS_END = 641.
+def piece_index(c: Int, pc: Int) -> Int:
+    let ligne0 = [0, 0, 513, 385, 257, 129, 1, 0, 577, 449, 321, 193, 65, 0]
+    let ligne1 = [0, 0, 577, 449, 321, 193, 65, 0, 513, 385, 257, 129, 1, 0]
+    if c == 0:
+        return ligne0[pc]
+    return ligne1[pc]
+
+# --- Évaluation -------------------------------------------------------------
+#
+# Étapes, toutes en arithmétique entière :
+#   1. accumulateur HalfKP par perspective (biais + colonnes des pièces
+#      actives, rois exclus), valeurs enveloppées en int16 comme en C ;
+#   2. transform : perspective du trait d'abord, ReLU écrêté à [0, 127] ;
+#   3. couche 1 : 512 -> 32, (somme >> 6) écrêté à [0, 127] ;
+#   4. couche 2 : 32 -> 32, idem ;
+#   5. sortie : (biais + somme) / 16, division tronquée vers zéro.
+
+def enveloppe16(x: Int) -> Int:
+    let y = x - (x / 65536) * 65536
+    if y >= 32768:
+        return y - 65536
+    if y < -32768:
+        return y + 65536
+    return y
+
+def evaluer(d: Array[UInt], placement: String, camp: Int) -> Int:
+    # Balayage du placement : rang 8 -> rang 1, fichier a -> h.
+    let mut pieces = array_new[Int]()
+    let mut cases = array_new[Int]()
+    let mut case_roi = [0, 0]
+    let mut rang = 7
+    let mut fichier = 0
+    let mut i = 0
+    while i < byte_len(placement):
+        let code = byte_at(placement, i)
+        if code == 47:
+            rang = rang - 1
+            fichier = 0
+        elif code >= 49 and code <= 56:
+            fichier = fichier + code - 48
+        else:
+            let pc = code_piece(code)
+            let sq = rang * 8 + fichier
+            if pc == 1:
+                case_roi[0] = sq
+            elif pc == 7:
+                case_roi[1] = sq
+            else:
+                pieces = array_push[Int](pieces, pc)
+                cases = array_push[Int](cases, sq)
+            fichier = fichier + 1
+        i = i + 1
+    # Accumulateurs des deux perspectives.
+    let mut entree = array_new[Int]()
+    let mut p = 0
+    while p < 2:
+        let mut persp = camp
+        if p == 1:
+            persp = 1 - camp
+        let mut acc = array_new[Int]()
+        let mut j = 0
+        while j < 256:
+            acc = array_push[Int](acc, i16a(d, off_biais_ft() + 2 * j))
+            j = j + 1
+        let ko = orient(persp, case_roi[persp])
+        let mut k = 0
+        while k < array_len[Int](pieces):
+            let idx = orient(persp, cases[k]) + piece_index(persp, pieces[k]) + 641 * ko
+            let base = off_poids_ft() + 2 * idx * 256
+            let mut jj = 0
+            while jj < 256:
+                acc[jj] = acc[jj] + i16a(d, base + 2 * jj)
+                jj = jj + 1
+            k = k + 1
+        let mut jj2 = 0
+        while jj2 < 256:
+            entree = array_push[Int](entree, borne(enveloppe16(acc[jj2]), 0, 127))
+            jj2 = jj2 + 1
+        p = p + 1
+    # Couche 1 : 512 -> 32.
+    let mut h1 = array_new[Int]()
+    let mut o = 0
+    while o < 32:
+        let mut t = i32a(d, off_biais_c1() + 4 * o)
+        let wo = off_poids_c1() + 512 * o
+        let mut ii = 0
+        while ii < 512:
+            if entree[ii] != 0:
+                t = t + entree[ii] * i8a(d, wo + ii)
+            ii = ii + 1
+        h1 = array_push[Int](h1, borne(div_tronc(t, 64), 0, 127))
+        o = o + 1
+    # Couche 2 : 32 -> 32.
+    let mut h2 = array_new[Int]()
+    let mut o2 = 0
+    while o2 < 32:
+        let mut t2 = i32a(d, off_biais_c2() + 4 * o2)
+        let wo2 = off_poids_c2() + 32 * o2
+        let mut ii2 = 0
+        while ii2 < 32:
+            if h1[ii2] != 0:
+                t2 = t2 + h1[ii2] * i8a(d, wo2 + ii2)
+            ii2 = ii2 + 1
+        h2 = array_push[Int](h2, borne(div_tronc(t2, 64), 0, 127))
+        o2 = o2 + 1
+    # Sortie.
+    let mut s = i32a(d, off_biais_sortie())
+    let mut j3 = 0
+    while j3 < 32:
+        s = s + i8a(d, off_poids_sortie() + j3) * h2[j3]
+        j3 = j3 + 1
+    return div_tronc(s, 16)
+
+def evaluer_fen(d: Array[UInt], fen: String) -> Int:
+    let mots = decouper(fen)
+    let mut camp = 0
+    if array_len[String](mots) > 1 and mots[1] == "b":
+        camp = 1
+    return evaluer(d, mots[0], camp)
+
+# --- Programme de démonstration ----------------------------------------------
+
+def main() -> Int:
+    match io.read_bytes(chemin_reseau()):
+        Err(_):
+            let _r = stdout_write(concat("erreur: impossible de lire ", concat(chemin_reseau(), "\n")))
+            return 1
+        Ok(d):
+            if not verifier(d):
+                let _r = stdout_write("erreur: fichier .nnue non conforme au format attendu\n")
+                return 1
+            let _r = stdout_write("reseau charge et verifie\n")
+            while true:
+                match stdin_read_line():
+                    Err(_):
+                        return 0
+                    Ok(ligne):
+                        let mots = decouper(ligne)
+                        if array_len[String](mots) > 0:
+                            if mots[0] == "bench":
+                                let n = unwrap_or_result[Int, ParseError](parse_int(mots[1]), 1000)
+                                let debut = time.now()
+                                let mut total = 0
+                                let mut k = 0
+                                while k < n:
+                                    total = total + evaluer(d, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", 0)
+                                    k = k + 1
+                                let ms = time.duration_ms(time.elapsed_since(debut))
+                                let _r2 = stdout_write(concat("bench: ", concat(to_string(n), concat(" evals en ", concat(to_string(ms), concat(" ms, somme=", concat(to_string(total), "\n")))))))
+                            elif mots[0] == "quit":
+                                return 0
+                            else:
+                                let mut camp = 0
+                                if array_len[String](mots) > 1 and mots[1] == "b":
+                                    camp = 1
+                                let sc = evaluer(d, mots[0], camp)
+                                let _r3 = stdout_write(concat(to_string(sc), "\n"))
+    return 0
